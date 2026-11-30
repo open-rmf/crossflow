@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
-*/
+ */
 
 pub const METERS_PER_SECOND_TO_KMH: f32 = 3600.0 / 1000.0;
 pub const VEHICLE_LENGTH_M: f32 = 5.0;
