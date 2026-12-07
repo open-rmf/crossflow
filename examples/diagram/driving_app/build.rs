@@ -21,7 +21,7 @@ use std::{
     path::PathBuf,
 };
 
-/// The sprite and font assets used by the traffic app are hosted on Gazebo
+/// The sprite and font assets used by the driving app are hosted on Gazebo
 /// Fuel instead of being stored in the git repository. This build script
 /// downloads them into the crate's `assets/` directory on the first build.
 const ASSETS_URL: &str = "https://fuel.gazebosim.org/1.0/Open-RMF/models/crossflow_traffic_app_assets/1/crossflow_traffic_app_assets.zip";

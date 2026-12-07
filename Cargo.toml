@@ -215,8 +215,8 @@ members = [
   "examples/diagram/calculator_ops_catalog",
   "examples/native",
   "examples/handbook_snippets",
-  "examples/diagram/traffic_app",
-  "examples/diagram/traffic_ops_catalog",
+  "examples/diagram/driving_app",
+  "examples/diagram/driving_ops_catalog",
 ]
 
 [[bin]]
