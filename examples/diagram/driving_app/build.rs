@@ -24,22 +24,27 @@ use std::{
 /// The sprite and font assets used by the driving app are hosted on Gazebo
 /// Fuel instead of being stored in the git repository. This build script
 /// downloads them into the crate's `assets/` directory on the first build.
-const ASSETS_URL: &str = "https://fuel.gazebosim.org/1.0/Open-RMF/models/crossflow_traffic_app_assets/1/crossflow_traffic_app_assets.zip";
+const ASSETS_URL: &str = "https://fuel.gazebosim.org/1.0/Open-RMF/models/crossflow_driving_app_assets/1/crossflow_driving_app_assets.zip";
 
 /// The files the app loads at runtime. If all of these are present, the
 /// download is skipped, so builds are offline-friendly after the first one.
 const REQUIRED_FILES: &[&str] = &[
-    "fonts/FiraSans-SemiBold.ttf",
-    "sprites/cars/car_blue_1.png",
-    "sprites/foliage/foliagePack_001.png",
-    "sprites/foliage/foliagePack_002.png",
-    "sprites/foliage/foliagePack_003.png",
-    "sprites/foliage/foliagePack_004.png",
-    "sprites/foliage/foliagePack_005.png",
-    "sprites/foliage/foliagePack_006.png",
-    "sprites/foliage/foliagePack_007.png",
-    "sprites/foliage/foliagePack_008.png",
-    "sprites/foliage/foliagePack_009.png",
+    "FiraSans-SemiBold.ttf",
+    "car_blue_1.png",
+    "foliagePack_001.png",
+    "foliagePack_002.png",
+    "foliagePack_003.png",
+    "foliagePack_004.png",
+    "foliagePack_005.png",
+    "foliagePack_006.png",
+    "foliagePack_007.png",
+    "foliagePack_008.png",
+    "foliagePack_009.png",
+];
+
+const EXCLUDE_FILES: &[&str] = &[
+    "model.config",
+    "license.txt",
 ];
 
 fn main() {
@@ -82,7 +87,7 @@ fn main() {
         let Some(relative_path) = entry.enclosed_name() else {
             continue;
         };
-        if !(relative_path.starts_with("fonts") || relative_path.starts_with("sprites")) {
+        if EXCLUDE_FILES.contains(&relative_path.to_str().unwrap().to_lowercase().as_str()) {
             continue;
         }
 

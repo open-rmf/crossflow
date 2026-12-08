@@ -50,7 +50,7 @@ script can fetch the newest value on its own schedule:
 
 ## Example workflows
 
-Ready-made JSON workflows live in `traffic_app/diagrams/`. Each one carries a
+Ready-made JSON workflows live in `driving_app/diagrams/`. Each one carries a
 description and input examples, and they are worth exploring in this order:
 
 | Workflow | What it demonstrates | Input |
@@ -81,11 +81,11 @@ cargo run -- serve
 ```
 
 The first build downloads the app's sprite and font assets from
-[Gazebo Fuel](https://app.gazebosim.org/Open-RMF/fuel/models/crossflow_traffic_app_assets)
+[Gazebo Fuel](https://app.gazebosim.org/Open-RMF/fuel/models/crossflow_driving_app_assets)
 into `assets/`, so it needs an internet connection; later builds reuse the
 downloaded files.
 
 Then open http://localhost:3000 to run the diagram editor app from your web
-browser. Load one of the workflows from `traffic_app/diagrams/`, click
+browser. Load one of the workflows from `driving_app/diagrams/`, click
 `Run Workflow`, enter an input (each workflow's input examples are listed in
 its side panel), and watch the vehicle react in the simulator window.

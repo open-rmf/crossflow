@@ -19,7 +19,7 @@ use bevy::prelude::*;
 use crossflow_diagram_editor::basic_executor::{
     self, BasicExecutorSetup, DiagramElementRegistry, Error, PluginSelection,
 };
-use traffic_ops_catalog::{
+use driving_ops_catalog::{
     MovementPlugin, PedestrianPlugin, SpawnWorldPlugin, SpeedLimitPlugin, TrafficSignalPlugin,
     UserInputPlugin,
 };
@@ -42,8 +42,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let py_event_loop = setup.registry.enable_python().unwrap();
         py_event_loop.spawn_thread_and_run();
 
-        // Register traffic node builders from the traffic_ops_catalog library.
-        traffic_ops_catalog::register(&mut setup);
+        // Register traffic node builders from the driving_ops_catalog library.
+        driving_ops_catalog::register(&mut setup);
         setup
     })
 }

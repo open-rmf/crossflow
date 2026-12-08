@@ -1,14 +1,14 @@
 [package]
-name = "traffic_app"
+name = "driving_app"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "traffic_app"
+name = "driving_app"
 
 [[bin]]
 path = "src/main.rs"
-name = "traffic_app"
+name = "driving_app"
 
 [dependencies]
 bevy = { workspace = true }
@@ -16,7 +16,7 @@ bevy_ecs = { workspace = true }
 crossflow = { version = "0.0.7", path = "../../..", features = ["diagram", "python"] }
 crossflow_diagram_editor = { path = "../../../diagram-editor", features = ["basic_executor"] }
 rand = { workspace = true }
-traffic_ops_catalog = { path = "../traffic_ops_catalog" }
+driving_ops_catalog = { path = "../driving_ops_catalog" }
 
 [build-dependencies]
 ureq = "2"

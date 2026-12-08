@@ -15,8 +15,8 @@
  *
  */
 
-// ANCHOR: traffic_app_example
+// ANCHOR: driving_app_example
 fn main() {
-    let _ = traffic_app::run();
+    let _ = driving_app::run();
 }
-// ANCHOR_END: traffic_app_example
+// ANCHOR_END: driving_app_example

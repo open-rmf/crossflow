@@ -221,10 +221,10 @@ impl FromWorld for WorldMeshes {
         let lane_dash_mat = materials.add(Color::Srgba(Colors::ANTIQUE_WHITE));
 
         let asset_server = world.resource::<AssetServer>();
-        let vehicle = asset_server.load("sprites/cars/car_blue_1.png");
+        let vehicle = asset_server.load("car_blue_1.png");
         let mut foliage = Vec::<Handle<Image>>::new();
         for id in 1..10 {
-            let texture_path = format!("sprites/foliage/foliagePack_00{}.png", id);
+            let texture_path = format!("foliagePack_00{}.png", id);
             foliage.push(asset_server.load(texture_path));
         }
 

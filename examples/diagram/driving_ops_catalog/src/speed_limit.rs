@@ -88,7 +88,7 @@ fn spawn_speed_signs(
                 parent.spawn((
                     Text2d::new(speed_limit.to_string()),
                     TextFont {
-                        font: asset_server.load("fonts/FiraSans-SemiBold.ttf"),
+                        font: asset_server.load("FiraSans-SemiBold.ttf"),
                         font_size: 32.0,
                         ..default()
                     },
