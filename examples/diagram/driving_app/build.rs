@@ -42,10 +42,7 @@ const REQUIRED_FILES: &[&str] = &[
     "foliagePack_009.png",
 ];
 
-const EXCLUDE_FILES: &[&str] = &[
-    "model.config",
-    "license.txt",
-];
+const EXCLUDE_FILES: &[&str] = &["model.config", "license.txt"];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
