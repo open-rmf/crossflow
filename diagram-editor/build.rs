@@ -6,12 +6,12 @@
 #[cfg(feature = "frontend")]
 mod frontend {
     use flate2::{Compression, write::GzEncoder, read::GzDecoder};
-    use sha2::Digest;
     use std::fs::File;
     use std::io::{BufReader, Read};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use tar::Builder;
+    use sha2::Digest;
 
     fn build_pnpm<W: std::io::Write>(make_encoding: impl FnOnce() -> W) {
         // Helper to run pnpm with fallback for Windows shims (`pnpm.cmd`) vs standalone binaries
@@ -92,23 +92,25 @@ mod frontend {
         });
     }
 
-    fn create_dist_hash<P: AsRef<Path>>(dist_tar_path: P) -> String {
+    fn dist_tar_bytes_from_file<P: AsRef<Path>>(dist_tar_path: P) -> Vec<u8> {
         let dist_tar_file = File::open(dist_tar_path).expect("dist.tar not found");
         let mut reader = BufReader::new(dist_tar_file);
-        let mut hasher = sha2::Sha256::new();
-        std::io::copy(&mut reader, &mut hasher).expect("failed to pass dist.tar through hasher");
-        let hash = hasher.finalize();
-        format!("{hash:x}")
+        let mut buffer = Vec::new();
+        std::io::copy(&mut reader, &mut buffer).expect("failed to read dist.tar");
+        buffer
     }
 
-    fn create_dist_tar_gz_hash<P: AsRef<Path>>(dist_tar_gz_path: P) -> String {
+    fn dist_tar_bytes_from_compressed_file<P: AsRef<Path>>(dist_tar_gz_path: P) -> Vec<u8> {
         let dist_tar_gz_file = File::open(dist_tar_gz_path).expect("failed to open dist.tar.gz");
         let mut decoder = GzDecoder::new(dist_tar_gz_file);
         let mut buffer = Vec::new();
         decoder.read(&mut buffer).expect("failed to decompress dist.tar.gz");
+        buffer
+    }
 
+    fn make_hash(buffer: &Vec<u8>) -> String {
         let mut hasher = sha2::Sha256::new();
-        hasher.update(&buffer);
+        hasher.update(buffer);
         let hash = hasher.finalize();
         format!("{hash:x}")
     }
@@ -137,14 +139,19 @@ mod frontend {
 
         if !force_rebuild && dist_tar_gz_exists
         {
-            let stored_dist_hash = create_dist_tar_gz_hash(&dist_tar_gz_path);
-            let current_dist_hash = create_dist_hash(&dist_tar_path);
+            let stored_dist = dist_tar_bytes_from_compressed_file(&dist_tar_gz_path);
+            let stored_dist_hash = make_hash(&stored_dist);
 
-            println!("cargo::warning=Stored hash:  {stored_dist_hash}");
-            println!("cargo::warning=Current hash: {current_dist_hash}");
+            let current_dist = dist_tar_bytes_from_file(&dist_tar_path);
+            let current_dist_hash = make_hash(&current_dist);
+
+
+            println!("cargo::warning=stored dist:  {stored_dist_hash}");
+            println!("cargo::warning=current dist: {current_dist_hash}");
+
             // Check if the hash of the actual frontend blob matches the hash of
             // the stored blob.
-            if stored_dist_hash == current_dist_hash {
+            if stored_dist == current_dist {
                 return;
             }
         }
