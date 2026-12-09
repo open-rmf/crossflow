@@ -5,7 +5,7 @@
 /// This allows downstream to build the crate without any of the js stack.
 #[cfg(feature = "frontend")]
 mod frontend {
-    use flate2::{Compression, write::GzEncoder};
+    use flate2::{Compression, write::GzEncoder, read::GzDecoder};
     use sha2::Digest;
     use std::fs::File;
     use std::io::{BufReader, Read};
@@ -98,19 +98,19 @@ mod frontend {
         let mut hasher = sha2::Sha256::new();
         std::io::copy(&mut reader, &mut hasher).expect("failed to pass dist.tar through hasher");
         let hash = hasher.finalize();
-        format!("{:x}", hash)
+        format!("{hash:x}")
     }
 
-    fn verify_hashes(mut cached_dist_hash_file: File, expected_hash: &str) -> bool {
-        let mut actual_hash = String::new();
-        if cached_dist_hash_file
-            .read_to_string(&mut actual_hash)
-            .is_err()
-        {
-            return false;
-        }
+    fn create_dist_tar_gz_hash<P: AsRef<Path>>(dist_tar_gz_path: P) -> String {
+        let dist_tar_gz_file = File::open(dist_tar_gz_path).expect("failed to open dist.tar.gz");
+        let mut decoder = GzDecoder::new(dist_tar_gz_file);
+        let mut buffer = Vec::new();
+        decoder.read(&mut buffer).expect("failed to decompress dist.tar.gz");
 
-        actual_hash == expected_hash
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&buffer);
+        let hash = hasher.finalize();
+        format!("{hash:x}")
     }
 
     pub fn build_frontend() {
@@ -127,26 +127,24 @@ mod frontend {
 
         let manifest_dir =
             std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is not set");
-        let cached_dist_hash_path = Path::new(&manifest_dir).join("dist.hash");
-        let cached_dist_hash_file = File::open(&cached_dist_hash_path);
-
         let dist_tar_gz_path = Path::new(&manifest_dir).join("dist.tar.gz");
         let dist_tar_gz_exists = std::fs::exists(&dist_tar_gz_path).is_ok_and(|x| x);
-
-        let dist_hash = create_dist_hash(dist_tar_path);
 
         let force_rebuild = std::env::var("BUILD_FRONTEND").is_ok_and(|x| {
             let x = x.to_lowercase();
             x == "1" || x == "true" || x == "yes"
         });
 
-        if !force_rebuild
-            && dist_tar_gz_exists
-            && let Ok(cached_dist_hash_file) = cached_dist_hash_file
+        if !force_rebuild && dist_tar_gz_exists
         {
-            // We have a compressed frontend build available and hash file saved.
-            // Now just check if the saved hash matches the latest uncompressed hash.
-            if verify_hashes(cached_dist_hash_file, &dist_hash) {
+            let stored_dist_hash = create_dist_tar_gz_hash(&dist_tar_gz_path);
+            let current_dist_hash = create_dist_hash(&dist_tar_path);
+
+            println!("cargo::warning=Stored hash:  {stored_dist_hash}");
+            println!("cargo::warning=Current hash: {current_dist_hash}");
+            // Check if the hash of the actual frontend blob matches the hash of
+            // the stored blob.
+            if stored_dist_hash == current_dist_hash {
                 return;
             }
         }
@@ -158,11 +156,10 @@ mod frontend {
                 "cargo::warning=Rebuilding frontend server because BUILD_FRONTEND env var is activated"
             );
         } else {
-            println!("Rebuilding frontend server after a change in the frontend UI");
+            println!("cargo::warning=Rebuilding frontend server after a change in the frontend UI");
         }
 
         build_compressed_pnpm(&dist_tar_gz_path);
-        std::fs::write(cached_dist_hash_path, &dist_hash).expect("Failed to save dist.hash");
     }
 }
 
