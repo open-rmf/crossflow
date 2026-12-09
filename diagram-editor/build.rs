@@ -11,7 +11,6 @@ mod frontend {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use tar::Builder;
-    use sha2::Digest;
 
     fn build_pnpm<W: std::io::Write>(make_encoding: impl FnOnce() -> W) {
         // Helper to run pnpm with fallback for Windows shims (`pnpm.cmd`) vs standalone binaries
@@ -104,15 +103,8 @@ mod frontend {
         let dist_tar_gz_file = File::open(dist_tar_gz_path).expect("failed to open dist.tar.gz");
         let mut decoder = GzDecoder::new(dist_tar_gz_file);
         let mut buffer = Vec::new();
-        decoder.read(&mut buffer).expect("failed to decompress dist.tar.gz");
+        decoder.read_to_end(&mut buffer).expect("failed to decompress dist.tar.gz");
         buffer
-    }
-
-    fn make_hash(buffer: &Vec<u8>) -> String {
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(buffer);
-        let hash = hasher.finalize();
-        format!("{hash:x}")
     }
 
     pub fn build_frontend() {
@@ -140,14 +132,7 @@ mod frontend {
         if !force_rebuild && dist_tar_gz_exists
         {
             let stored_dist = dist_tar_bytes_from_compressed_file(&dist_tar_gz_path);
-            let stored_dist_hash = make_hash(&stored_dist);
-
             let current_dist = dist_tar_bytes_from_file(&dist_tar_path);
-            let current_dist_hash = make_hash(&current_dist);
-
-
-            println!("cargo::warning=stored dist:  {stored_dist_hash}");
-            println!("cargo::warning=current dist: {current_dist_hash}");
 
             // Check if the hash of the actual frontend blob matches the hash of
             // the stored blob.
