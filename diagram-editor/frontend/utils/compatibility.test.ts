@@ -6,12 +6,19 @@ import {
   createSectionEdge,
 } from '../edges';
 import { NodeManager } from '../node-manager';
-import { createOperationNode } from '../nodes';
-import type { DiagramElementMetadata, SectionTemplate } from '../types/api';
+import { createOperationNode, createScopeNode } from '../nodes';
+import type {
+  DiagramElementMetadata,
+  NamespaceList,
+  OutputKey,
+  PortRef,
+  SectionTemplate,
+} from '../types/api';
 import {
   buildCompatibilityRequest,
   buildConnectionPreview,
   checkCompatibility,
+  nodesForPorts,
   prepareConnection,
 } from './compatibility';
 import { loadTemplate } from './load-diagram';
@@ -372,4 +379,108 @@ test('compatibility checks preserve provisional unknown results', async () => {
     connections: [{ id: 'edge' }],
   });
   expect(results.get('edge')).toEqual(response);
+});
+
+describe('nodes related to compatibility results', () => {
+  function input(
+    namespaces: NamespaceList,
+    name: string,
+    exposed_namespace: string | null = null,
+  ): PortRef {
+    return { Input: { named: { namespaces, name, exposed_namespace } } };
+  }
+
+  function output(
+    namespaces: NamespaceList,
+    operation: string,
+    key: OutputKey = ['next'],
+  ): PortRef {
+    return { Output: { Named: { namespaces, operation, key } } };
+  }
+
+  test('resolves ports to the nodes that display their operations', () => {
+    const unzip = operationNode({ type: 'unzip', next: [] }, 'unzip');
+    const section = operationNode(
+      { type: 'section', template: 'producer' },
+      'section',
+    );
+    const [scope, scopeStart, scopeTerminate] = createScopeNode(
+      ROOT_NAMESPACE,
+      undefined,
+      { x: 0, y: 0 },
+      {
+        type: 'scope',
+        start: { builtin: 'dispose' },
+        next: { builtin: 'dispose' },
+        ops: {},
+      },
+      'scope',
+    );
+    const child = createOperationNode(
+      ':scope',
+      scope.id,
+      { x: 0, y: 0 },
+      { type: 'fork_clone', next: [] },
+      'child',
+    );
+    const nodeManager = new NodeManager([
+      unzip,
+      section,
+      scope,
+      scopeStart,
+      scopeTerminate,
+      child,
+    ]);
+
+    const nodes = nodesForPorts(nodeManager, [
+      input([], 'unzip'),
+      output([], 'unzip', ['next', 0]),
+      input(['scope'], 'child'),
+      { Input: { terminate: ['scope'] } },
+      { Input: { cancel: ['scope'] } },
+      // Operations inside of a section are shown by the section's node.
+      input(['section'], 'hidden'),
+      input([], 'request', 'section'),
+      // Neither of these is displayed by the editor.
+      { Input: 'dispose' },
+      input([], 'missing'),
+    ]);
+    expect(nodes.map(({ id }) => id)).toEqual([
+      unzip.id,
+      child.id,
+      scopeTerminate.id,
+      scope.id,
+      section.id,
+    ]);
+  });
+
+  test('resolves ports of the template that is being edited', () => {
+    const { nodes } = loadTemplate({
+      inputs: { request: 'processor' },
+      outputs: ['response'],
+      ops: {
+        processor: { type: 'node', builder: 'updated', next: 'response' },
+      },
+    });
+    const nodeManager = new NodeManager(nodes);
+    const nodeOfType = (type: string) =>
+      nodes.find((node) => node.type === type)!.id;
+
+    const related = nodesForPorts(
+      nodeManager,
+      [
+        input(['__template__'], 'processor'),
+        input([], 'request', '__template__'),
+        output([], '__template__', ['connect', 'response']),
+        // The wrapper diagram around the template is not displayed.
+        input([], 'processor'),
+      ],
+      'edited',
+    );
+    expect(related.map(({ id }) => id)).toEqual([
+      nodeOfType('node'),
+      nodeOfType('sectionInput'),
+      nodeOfType('sectionOutput'),
+    ]);
+  });
 });

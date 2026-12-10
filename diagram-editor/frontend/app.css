@@ -72,3 +72,20 @@
   stroke: var(--mui-palette-error-main);
   filter: drop-shadow(0 0 3px rgb(244 67 54 / 60%));
 }
+.related-node-highlight {
+  position: absolute;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  border: 2px dashed;
+  border-radius: 8px;
+  pointer-events: none;
+}
+.related-node-highlight-error {
+  border-color: var(--mui-palette-error-main);
+  box-shadow: 0 0 0 4px rgb(244 67 54 / 18%);
+}
+.related-node-highlight-warning {
+  border-color: var(--mui-palette-warning-main);
+  box-shadow: 0 0 0 4px rgb(255 152 0 / 18%);
+}

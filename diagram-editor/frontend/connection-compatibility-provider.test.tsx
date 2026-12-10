@@ -33,6 +33,8 @@ jest.mock('./api-client-provider', () => ({ useApiClient: () => mockApi }));
 jest.mock('@xyflow/react', () => ({
   ...jest.requireActual('@xyflow/react'),
   useConnection: () => mockConnection,
+  // There is no rendered viewport to portal into.
+  ViewportPortal: ({ children }: { children: React.ReactNode }) => children,
 }));
 
 function graph(nodeCount = 3): CompatibilityGraph {
@@ -193,7 +195,7 @@ function HandleFeedback({ nodeId }: { nodeId: string }) {
 function DragFeedback({ value }: { value: CompatibilityGraph }) {
   const compatibility = useCompatibilityGraph(value);
   return (
-    <ReactFlowProvider>
+    <ReactFlowProvider initialNodes={value.nodeManager.nodes}>
       <ConnectionCompatibilityProvider value={compatibility}>
         {value.nodeManager.nodes.map(({ id }) => (
           <HandleFeedback key={id} nodeId={id} />
@@ -256,4 +258,98 @@ test('checks only the hovered pair and shares its pending result between handles
   expect(mockApi.checkCompatibility).toHaveBeenCalledTimes(2);
   expect(screen.getByTestId(firstTarget.id)).toBeEmptyDOMElement();
   expect(screen.getByTestId(secondTarget.id)).toHaveTextContent('wrong type');
+});
+
+test.each([
+  ['incompatible', 'related-node-highlight-error'],
+  ['unknown', 'related-node-highlight-warning'],
+] as const)(
+  'outlines the operations that an %s connection relates to',
+  async (status, className) => {
+    const initial = graph();
+    initial.edges = [];
+    const [source, target, related] = initial.nodeManager.nodes;
+    const relatedOpId = related.type === 'fork_clone' ? related.data.opId : '';
+    mockApi.checkCompatibility.mockImplementation(
+      (request: CompatibilityRequest) =>
+        of({
+          results: request.connections.map(({ id }) => ({
+            id,
+            status,
+            reason: 'broken elsewhere',
+            relatedPorts: [
+              {
+                Input: {
+                  named: {
+                    namespaces: [],
+                    exposed_namespace: null,
+                    name: relatedOpId,
+                  },
+                },
+              },
+            ],
+          })),
+        }),
+    );
+    mockConnection = {
+      ...mockConnection,
+      inProgress: true,
+      fromHandle: { nodeId: source.id, id: null, type: 'source' },
+      toHandle: { nodeId: target.id, id: null, type: 'target' },
+    };
+    const { rerender } = render(<DragFeedback value={initial} />);
+
+    expect(
+      await screen.findByText(`Related: ${relatedOpId}`),
+    ).toBeInTheDocument();
+    const highlights = screen.getAllByTestId('related-node-highlight');
+    expect(highlights.map((highlight) => highlight.dataset.nodeId)).toEqual([
+      related.id,
+    ]);
+    expect(highlights[0]).toHaveClass(className);
+
+    mockConnection = { ...mockConnection, toHandle: null };
+    rerender(<DragFeedback value={initial} />);
+    expect(screen.queryByTestId('related-node-highlight')).toBeNull();
+    expect(screen.queryByText(/^Related:/)).toBeNull();
+  },
+);
+
+test('does not outline related operations of a compatible connection', async () => {
+  const initial = graph();
+  initial.edges = [];
+  const [source, target, related] = initial.nodeManager.nodes;
+  mockApi.checkCompatibility.mockImplementation(
+    (request: CompatibilityRequest) =>
+      of({
+        results: request.connections.map(({ id }) => ({
+          id,
+          status: 'compatible',
+          reason: 'types match',
+          relatedPorts: [
+            {
+              Input: {
+                named: {
+                  namespaces: [],
+                  exposed_namespace: null,
+                  name: related.type === 'fork_clone' ? related.data.opId : '',
+                },
+              },
+            },
+          ],
+        })),
+      }),
+  );
+  mockConnection = {
+    ...mockConnection,
+    inProgress: true,
+    fromHandle: { nodeId: source.id, id: null, type: 'source' },
+    toHandle: { nodeId: target.id, id: null, type: 'target' },
+  };
+  render(<DragFeedback value={initial} />);
+
+  await waitFor(() =>
+    expect(screen.getByTestId(target.id)).toHaveTextContent('types match'),
+  );
+  expect(screen.queryByTestId('related-node-highlight')).toBeNull();
 });

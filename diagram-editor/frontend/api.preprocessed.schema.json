@@ -265,6 +265,13 @@
         "reason": {
           "type": "string"
         },
+        "relatedPorts": {
+          "description": "Ports outside of the checked connection that are involved in the\nreason, such as the ports where an error started. The editor highlights\ntheir operations so users can find problems elsewhere in the diagram.",
+          "items": {
+            "$ref": "#/$defs/PortRef"
+          },
+          "type": "array"
+        },
         "sourceType": {
           "type": [
             "string",

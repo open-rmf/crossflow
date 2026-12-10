@@ -1567,6 +1567,11 @@ function DiagramEditor() {
         <ConnectionHintPanel
           nodeManager={nodeManager}
           reconnectingEdgeId={reconnectingEdgeId}
+          templateId={
+            editorMode.mode === EditorMode.Template
+              ? editorMode.templateId
+              : undefined
+          }
           edgeResult={
             inspectedEdgeId
               ? compatibility.edgeResults.get(inspectedEdgeId)

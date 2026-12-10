@@ -1791,16 +1791,21 @@ impl Inferences {
             PortRef::Output(output) => self.scope_outputs.get(output).cloned().map(PortRef::Input),
             PortRef::Input(_) => None,
         };
-        let evaluation = self
-            .get_evaluation(scope_input.as_ref().unwrap_or(port))
-            .in_port(|| port.clone())?;
+        let key = scope_input.as_ref().unwrap_or(port);
+        let evaluation = self.get_evaluation(key).map_err(|error| {
+            error
+                .in_port(port.clone())
+                .caused_by(self.error_causes(key, metadata))
+        })?;
         if let Some(error) = &evaluation.error {
             let error = if evaluation.certain {
                 error.clone()
             } else {
                 DiagramErrorCode::CannotInferType(port.clone())
             };
-            return Err(error.in_port(port.clone()));
+            return Err(error
+                .in_port(port.clone())
+                .caused_by(self.error_causes(key, metadata)));
         }
         let operation = port_operation(port);
         if let Some(consumer) = operation
@@ -1813,6 +1818,60 @@ impl Inferences {
             .message_type
             .ok_or_else(|| DiagramErrorCode::CannotInferType(port.clone()).in_port(port.clone()))?;
         Ok((message_type, evaluation.certain))
+    }
+
+    /// Find the ports whose own errors left `port` without a usable inference.
+    ///
+    /// An error spreads to every port that depends on the failed one, so the
+    /// error reported for a port may have started anywhere upstream of it. This
+    /// follows the failed dependencies back to the ports where the errors
+    /// started: those that failed during setup, and those that failed while
+    /// all of their own dependencies were fine.
+    fn error_causes(&self, port: &PortRef, metadata: &dyn MetadataAccess) -> Vec<PortRef> {
+        let context = ConstraintContext {
+            inferences: self,
+            metadata,
+            certain: None,
+        };
+        let failed = |port: &PortRef| {
+            !self
+                .get_evaluation(port)
+                .is_ok_and(|evaluation| evaluation.error.is_none())
+        };
+
+        let mut causes = Vec::new();
+        let mut visited = HashSet::from([port.clone()]);
+        let mut queue = vec![port.clone()];
+        while let Some(next) = queue.pop() {
+            let Ok(evaluation) = self.get_evaluation(&next) else {
+                causes.push(next);
+                continue;
+            };
+            if evaluation.error.is_none() {
+                continue;
+            }
+
+            let failed_dependencies: SmallVec<[PortRef; 8]> = evaluation
+                .constraint
+                .iter()
+                .flat_map(|constraint| constraint.dependencies(&context))
+                .filter(|dependency| failed(dependency))
+                .collect();
+            if failed_dependencies.is_empty() {
+                causes.push(next);
+                continue;
+            }
+
+            for dependency in failed_dependencies {
+                if visited.insert(dependency.clone()) {
+                    queue.push(dependency);
+                }
+            }
+        }
+
+        causes.sort();
+        causes.dedup();
+        causes
     }
 
     fn resolved_type(&self, port: &PortRef) -> Result<usize, DiagramErrorCode> {
@@ -2487,6 +2546,61 @@ mod tests {
             inference[&missing][0].as_ref().unwrap_err().code,
             crate::DiagramErrorCode::UnknownPort(_)
         ));
+    }
+
+    #[test]
+    fn infer_port_errors_report_their_upstream_causes() {
+        let fixture = DiagramTestFixture::new();
+        let diagram = Diagram::from_json(json!({
+            "version": "0.1.0",
+            "start": "source",
+            "ops": {
+                "source": { "type": "node", "builder": "add", "next": "unzip" },
+                "unzip": { "type": "unzip", "next": ["clone"] },
+                "clone": { "type": "fork_clone", "next": ["after"] },
+                "after": { "type": "node", "builder": "multiply3", "next": { "builtin": "terminate" } }
+            }
+        }))
+        .unwrap();
+        let unzip: PortRef = (&NextOperation::Name("unzip".into())).into();
+        let unzip_output: PortRef = output_ref(&"unzip".into()).next_index(0).into();
+        let clone: PortRef = (&NextOperation::Name("clone".into())).into();
+        let clone_output: PortRef = output_ref(&"clone".into()).next_index(0).into();
+        let ports = [
+            unzip.clone(),
+            unzip_output.clone(),
+            clone.clone(),
+            clone_output.clone(),
+        ];
+        let inference = diagram
+            .infer_message_types_for_ports_individually(
+                &fixture.registry,
+                InferenceBoundaryConditions::json_messages(&fixture.registry, []).unwrap(),
+                ports,
+            )
+            .unwrap();
+        let error_of = |port: &PortRef| inference[port][0].as_ref().unwrap_err();
+
+        // The failure starts at the unzip input, so it has no other cause.
+        let unzip_error = error_of(&unzip);
+        assert!(matches!(
+            unzip_error.code,
+            crate::DiagramErrorCode::NotUnzippable(_)
+        ));
+        assert_eq!(unzip_error.context.port(), Some(&unzip));
+        assert!(unzip_error.context.causes().is_empty());
+
+        // Every port downstream of the unzip fails because of it, however far
+        // the failure has spread.
+        for port in [&unzip_output, &clone, &clone_output] {
+            let error = error_of(port);
+            assert_eq!(error.context.port(), Some(port));
+            assert_eq!(
+                error.context.causes(),
+                std::slice::from_ref(&unzip),
+                "{port}"
+            );
+        }
     }
 
     #[test]
