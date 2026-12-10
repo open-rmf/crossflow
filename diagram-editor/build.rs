@@ -5,7 +5,7 @@
 /// This allows downstream to build the crate without any of the js stack.
 #[cfg(feature = "frontend")]
 mod frontend {
-    use flate2::{Compression, write::GzEncoder, read::GzDecoder};
+    use flate2::{Compression, read::GzDecoder, write::GzEncoder};
     use std::fs::File;
     use std::io::{BufReader, Read};
     use std::path::{Path, PathBuf};
@@ -103,7 +103,9 @@ mod frontend {
         let dist_tar_gz_file = File::open(dist_tar_gz_path).expect("failed to open dist.tar.gz");
         let mut decoder = GzDecoder::new(dist_tar_gz_file);
         let mut buffer = Vec::new();
-        decoder.read_to_end(&mut buffer).expect("failed to decompress dist.tar.gz");
+        decoder
+            .read_to_end(&mut buffer)
+            .expect("failed to decompress dist.tar.gz");
         buffer
     }
 
@@ -129,8 +131,7 @@ mod frontend {
             x == "1" || x == "true" || x == "yes"
         });
 
-        if !force_rebuild && dist_tar_gz_exists
-        {
+        if !force_rebuild && dist_tar_gz_exists {
             let stored_dist = dist_tar_bytes_from_compressed_file(&dist_tar_gz_path);
             let current_dist = dist_tar_bytes_from_file(&dist_tar_path);
 
