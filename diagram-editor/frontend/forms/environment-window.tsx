@@ -1,14 +1,19 @@
-import createCache from '@emotion/cache';
+import createCache, { type EmotionCache } from '@emotion/cache';
 import { CacheProvider } from '@emotion/react';
 import { ThemeProvider, useTheme } from '@mui/material';
-import {
-  type ReactNode,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+
+const styleCaches = new WeakMap<Document, EmotionCache>();
+
+function getStyleCache(target: Document) {
+  let cache = styleCaches.get(target);
+  if (!cache) {
+    cache = createCache({ key: 'environment', container: target.head });
+    styleCaches.set(target, cache);
+  }
+  return cache;
+}
 
 // Keep the portal target stable so moving windows does not remount CodeMirror.
 export function EnvironmentWindow({
@@ -22,10 +27,6 @@ export function EnvironmentWindow({
   const anchor = useRef<HTMLDivElement>(null);
   const theme = useTheme();
   const target = popup?.document || document;
-  const cache = useMemo(
-    () => createCache({ key: 'environment', container: target.head }),
-    [target],
-  );
   useLayoutEffect(() => {
     (popup?.document.body || anchor.current)?.appendChild(host);
     if (!popup) return;
@@ -56,7 +57,7 @@ export function EnvironmentWindow({
     <>
       <div ref={anchor} />
       {createPortal(
-        <CacheProvider value={cache}>
+        <CacheProvider value={getStyleCache(target)}>
           <ThemeProvider
             theme={{
               ...theme,
