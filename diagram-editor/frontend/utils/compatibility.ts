@@ -8,6 +8,8 @@ import {
   type DiagramEditorNode,
   isBuiltinNode,
   isOperationNode,
+  START_ID,
+  TERMINATE_ID,
 } from '../nodes';
 import type {
   CompatibilityConnection,
@@ -28,7 +30,7 @@ import {
   validateEdgeSimple,
 } from './connection';
 import { exportDiagram, exportTemplate } from './export-diagram';
-import { ROOT_NAMESPACE, splitNamespaces } from './namespace';
+import { joinNamespaces, ROOT_NAMESPACE, splitNamespaces } from './namespace';
 
 const TEMPLATE_SECTION = '__template__';
 
@@ -498,4 +500,120 @@ export async function checkCompatibility(
 ): Promise<Map<string, CompatibilityResult>> {
   const response = await firstValueFrom(apiClient.checkCompatibility(request));
   return new Map(response.results.map((result) => [result.id, result]));
+}
+
+/**
+ * The path of operation names that leads to the operation of `port`, starting
+ * from the root of the diagram, or `null` if the editor does not display it.
+ */
+function portPath(port: PortRef): string[] | null {
+  if ('Output' in port) {
+    const output = port.Output;
+    if ('Start' in output) {
+      return [...output.Start, START_ID];
+    }
+    return [...output.Named.namespaces, output.Named.operation];
+  }
+
+  const operation = port.Input;
+  if (operation === 'dispose') {
+    return null;
+  }
+  if ('named' in operation) {
+    const { namespaces, exposed_namespace, name } = operation.named;
+    // An exposed port belongs to the section that exposes it.
+    return [...namespaces, exposed_namespace ?? name];
+  }
+  if ('terminate' in operation) {
+    return [...operation.terminate, TERMINATE_ID];
+  }
+  // Cancelling and streaming out belong to the scope that contains them.
+  if ('cancel' in operation) {
+    return operation.cancel;
+  }
+  if ('implicit_cancel' in operation) {
+    return operation.implicit_cancel;
+  }
+  return operation.stream_out.namespaces;
+}
+
+/**
+ * Find the node of a template interface while that template is being edited.
+ */
+function templateInterfaceNode(
+  nodeManager: NodeManager,
+  port: PortRef,
+): DiagramEditorNode | null {
+  if ('Output' in port && 'Named' in port.Output) {
+    const { namespaces, operation, key } = port.Output.Named;
+    if (
+      namespaces.length === 0 &&
+      operation === TEMPLATE_SECTION &&
+      key[0] === 'connect'
+    ) {
+      return (
+        nodeManager.nodes.find(
+          (node) =>
+            node.type === 'sectionOutput' && node.data.outputId === key[1],
+        ) ?? null
+      );
+    }
+  }
+
+  if ('Input' in port && typeof port.Input === 'object') {
+    const operation = port.Input;
+    if (
+      'named' in operation &&
+      operation.named.namespaces.length === 0 &&
+      operation.named.exposed_namespace === TEMPLATE_SECTION
+    ) {
+      return (
+        nodeManager.nodes.find(
+          (node) =>
+            (node.type === 'sectionInput' || node.type === 'sectionBuffer') &&
+            node.data.remappedId === operation.named.name,
+        ) ?? null
+      );
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Find the nodes that display the operations of `ports`, such as the ports
+ * that a compatibility result relates to. A port inside of a section belongs
+ * to the section's node. Ports that the editor does not display are skipped.
+ */
+export function nodesForPorts(
+  nodeManager: NodeManager,
+  ports: readonly PortRef[],
+  templateId?: string,
+): DiagramEditorNode[] {
+  const nodes = new Map<string, DiagramEditorNode>();
+  for (const port of ports) {
+    let node =
+      templateId === undefined
+        ? null
+        : templateInterfaceNode(nodeManager, port);
+    let path = node ? null : portPath(port);
+    if (path && templateId !== undefined) {
+      // The edited template is exported as a section of a wrapper diagram,
+      // which has no other operations that the editor displays.
+      path = path[0] === TEMPLATE_SECTION ? path.slice(1) : null;
+    }
+
+    // Use the deepest operation along the path that the editor displays, so
+    // operations hidden inside of a section resolve to the section's node.
+    for (let depth = path?.length ?? 0; !node && path && depth > 0; depth--) {
+      node = nodeManager.tryGetNodeFromNamespaceOpId(
+        joinNamespaces(ROOT_NAMESPACE, ...path.slice(0, depth - 1)),
+        path[depth - 1],
+      );
+    }
+    if (node) {
+      nodes.set(node.id, node);
+    }
+  }
+  return [...nodes.values()];
 }

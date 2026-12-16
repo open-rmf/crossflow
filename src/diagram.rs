@@ -920,9 +920,17 @@ impl DiagramError {
         Self {
             context: DiagramErrorContext {
                 port_id: Some(port_id.into()),
+                cause: None,
             },
             code,
         }
+    }
+
+    /// Record the port elsewhere in the diagram whose own error led to this
+    /// error. The port where this error was detected is never its cause.
+    fn caused_by(mut self, cause: Option<PortRef>) -> Self {
+        self.context.cause = cause.filter(|cause| self.context.port_id.as_ref() != Some(cause));
+        self
     }
 }
 
@@ -944,6 +952,21 @@ impl<T> WithContext for Result<T, DiagramErrorCode> {
 #[derive(Default, Debug)]
 pub struct DiagramErrorContext {
     port_id: Option<PortRef>,
+    cause: Option<PortRef>,
+}
+
+impl DiagramErrorContext {
+    /// The port where the error was detected, if it is known.
+    pub fn port(&self) -> Option<&PortRef> {
+        self.port_id.as_ref()
+    }
+
+    /// The port elsewhere in the diagram whose own error led to this error.
+    /// This is `None` when the error started where it was detected, or when
+    /// its cause is not known.
+    pub fn cause(&self) -> Option<&PortRef> {
+        self.cause.as_ref()
+    }
 }
 
 impl Display for DiagramErrorContext {
