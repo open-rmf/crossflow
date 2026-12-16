@@ -144,6 +144,7 @@ impl Diagram {
             inferences: &inferences,
             metadata: lookup,
             certain: None,
+            failed_dependency: None,
         };
         // A template forwards producers, but a scope first converts them at its boundary.
         let scope_boundaries: HashMap<_, _> = inferences
@@ -290,6 +291,7 @@ impl Diagram {
                         inferences: &inferences,
                         metadata: lookup,
                         certain: None,
+                        failed_dependency: None,
                     };
                     let dependencies = constraint.dependencies(&ctx);
                     for dependency in dependencies {
@@ -310,7 +312,7 @@ impl Diagram {
             // Setup failures are exposed to dependents and queries through get_evaluation;
             // they must not abort this queue if the failed operation registered ports.
             let evaluation = &inferences.evaluations[&port];
-            let (result, mut certain) = evaluation.evaluate(&inferences, lookup);
+            let (result, mut certain, failed_dependency) = evaluation.evaluate(&inferences, lookup);
             let (message_type, error) = match result {
                 Ok(None) => {
                     // Retain only a provisional hint, so feedback cannot keep
@@ -341,6 +343,7 @@ impl Diagram {
             if partial || message_type.is_some() {
                 evaluation.message_type = message_type;
             }
+            evaluation.failed_dependency = failed_dependency.filter(|_| error.is_some());
             evaluation.error = error;
             evaluation.certain = certain;
         }
@@ -968,6 +971,7 @@ pub struct ConstraintContext<'a> {
     inferences: &'a Inferences,
     pub metadata: &'a dyn MetadataAccess,
     certain: Option<&'a Cell<bool>>,
+    failed_dependency: Option<&'a Cell<Option<PortRef>>>,
 }
 
 impl<'a> ConstraintContext<'a> {
@@ -985,13 +989,18 @@ impl<'a> ConstraintContext<'a> {
                 certain.set(false);
             }
         }
-        let evaluation = evaluation?;
-        if evaluation.error.is_some() {
-            // A broken dependency leaves this port unresolved; its error does
-            // not prove that a connection involving this port is incompatible.
-            return Err(DiagramErrorCode::CannotInferType(port));
+        // A broken dependency leaves this port unresolved; its error does
+        // not prove that a connection involving this port is incompatible.
+        let evaluation = evaluation.and_then(|evaluation| match evaluation.error {
+            Some(_) => Err(DiagramErrorCode::CannotInferType(port.clone())),
+            None => Ok(evaluation),
+        });
+        if let (Err(_), Some(failed_dependency)) = (&evaluation, self.failed_dependency) {
+            // Every constraint passes this error on, so the dependency is what
+            // made the constraint fail.
+            failed_dependency.set(Some(port));
         }
-        Ok(&evaluation.message_type)
+        Ok(&evaluation?.message_type)
     }
 
     pub fn connections_into(&self, operation: &OperationRef) -> SmallVec<[OutputRef; 8]> {
@@ -1519,6 +1528,8 @@ struct MessageTypeInference {
     message_type: Option<usize>,
     constraint: Option<Arc<dyn MessageTypeConstraint>>,
     error: Option<DiagramErrorCode>,
+    /// The dependency whose own error caused `error`, if it did not start here.
+    failed_dependency: Option<PortRef>,
     certain: bool,
 }
 
@@ -1527,18 +1538,24 @@ impl MessageTypeInference {
         &self,
         inference: &Inferences,
         registry: &dyn MetadataAccess,
-    ) -> (MessageTypeEvaluation, bool) {
+    ) -> (MessageTypeEvaluation, bool, Option<PortRef>) {
         let Some(constraint) = &self.constraint else {
-            return (Ok(self.message_type), true);
+            return (Ok(self.message_type), true, None);
         };
 
         let certain = Cell::new(true);
+        let failed_dependency = Cell::new(None);
         let ctx = ConstraintContext {
             inferences: inference,
             metadata: registry,
             certain: Some(&certain),
+            failed_dependency: Some(&failed_dependency),
         };
-        (constraint.evaluate(&ctx), certain.get())
+        (
+            constraint.evaluate(&ctx),
+            certain.get(),
+            failed_dependency.take(),
+        )
     }
 }
 
@@ -1629,17 +1646,30 @@ struct BufferConsumer {
     cloned: Vec<IdentifierRef<'static>>,
 }
 
+/// Why a buffer consumer cannot use the buffers that it was given.
+struct BufferConsumerError {
+    code: DiagramErrorCode,
+    /// The buffer that the problem lies with, if it lies with one of them.
+    buffer: Option<OperationRef>,
+}
+
+impl From<DiagramErrorCode> for BufferConsumerError {
+    fn from(code: DiagramErrorCode) -> Self {
+        Self { code, buffer: None }
+    }
+}
+
 impl BufferConsumer {
     fn validate(
         &self,
         inferences: &Inferences,
         metadata: &dyn MetadataAccess,
-    ) -> Result<(), DiagramErrorCode> {
+    ) -> Result<(), BufferConsumerError> {
         let output_type = inferences.resolved_type(&self.output)?;
         let layout = match self.kind {
             BufferConsumerKind::Join => {
                 if self.buffers.is_empty() {
-                    return Err(DiagramErrorCode::EmptyJoin);
+                    return Err(DiagramErrorCode::EmptyJoin.into());
                 }
                 metadata.join_layout(output_type)?
             }
@@ -1655,7 +1685,8 @@ impl BufferConsumer {
                         .iter()
                         .map(|(member, _)| member.clone())
                         .collect(),
-                });
+                }
+                .into());
             }
         }
         if let BufferMapLayoutHints::Static(hints) = layout {
@@ -1668,18 +1699,25 @@ impl BufferConsumer {
                 return Err(DiagramErrorCode::IncompatibleBuffers(IncompatibleLayout {
                     missing_buffers,
                     ..Default::default()
-                }));
+                })
+                .into());
             }
         }
         let mut unresolved = None;
         for (member, buffer) in &self.buffers {
+            let with_buffer = |code| BufferConsumerError {
+                code,
+                buffer: Some(buffer.clone()),
+            };
             let hint = match layout {
                 BufferMapLayoutHints::Dynamic(dynamic) => {
                     if !dynamic.is_compatible(member) {
-                        return Err(DiagramErrorCode::IncompatibleBuffers(IncompatibleLayout {
-                            forbidden_buffers: vec![member.clone()],
-                            ..Default::default()
-                        }));
+                        return Err(with_buffer(DiagramErrorCode::IncompatibleBuffers(
+                            IncompatibleLayout {
+                                forbidden_buffers: vec![member.clone()],
+                                ..Default::default()
+                            },
+                        )));
                     }
                     dynamic.hint.as_ref()
                 }
@@ -1693,9 +1731,9 @@ impl BufferConsumer {
                 Err(
                     error @ (DiagramErrorCode::InvalidOperation(_)
                     | DiagramErrorCode::CircularRedirect(_)),
-                ) => return Err(error),
+                ) => return Err(with_buffer(error)),
                 Err(error) => {
-                    unresolved.get_or_insert(error);
+                    unresolved.get_or_insert_with(|| with_buffer(error));
                     continue;
                 }
             };
@@ -1714,15 +1752,15 @@ impl BufferConsumer {
                 _ => None,
             };
             if self.cloned.contains(member) && !metadata.can_clone(buffer_type)? {
-                return Err(DiagramErrorCode::NotCloneable(
+                return Err(with_buffer(DiagramErrorCode::NotCloneable(
                     metadata.message_type_name(buffer_type)?.to_owned().into(),
-                ));
+                )));
             }
             if let Some(required) = incompatible_with {
-                return Err(DiagramErrorCode::IncompatibleBufferType {
+                return Err(with_buffer(DiagramErrorCode::IncompatibleBufferType {
                     source_type: metadata.message_type_name(buffer_type)?.to_owned().into(),
                     target_type: metadata.message_type_name(required)?.to_owned().into(),
-                });
+                }));
             }
         }
         if let Some(error) = unresolved {
@@ -1792,27 +1830,29 @@ impl Inferences {
             PortRef::Input(_) => None,
         };
         let key = scope_input.as_ref().unwrap_or(port);
-        let evaluation = self.get_evaluation(key).map_err(|error| {
-            error
-                .in_port(port.clone())
-                .caused_by(self.error_causes(key, metadata))
-        })?;
+        let evaluation = self.get_evaluation(key).in_port(|| port.clone())?;
         if let Some(error) = &evaluation.error {
             let error = if evaluation.certain {
                 error.clone()
             } else {
                 DiagramErrorCode::CannotInferType(port.clone())
             };
-            return Err(error
-                .in_port(port.clone())
-                .caused_by(self.error_causes(key, metadata)));
+            return Err(error.in_port(port.clone()).caused_by(self.error_cause(key)));
         }
         let operation = port_operation(port);
         if let Some(consumer) = operation
             .as_ref()
             .and_then(|op| self.buffer_consumers.get(op))
         {
-            consumer.validate(self, metadata).in_port(|| port.clone())?;
+            consumer.validate(self, metadata).map_err(|error| {
+                // Point at the buffer itself, unless its own type is missing
+                // because of an error somewhere before it.
+                let cause = error.buffer.map(|buffer| {
+                    let buffer = PortRef::Input(buffer);
+                    self.error_cause(&buffer).unwrap_or(buffer)
+                });
+                error.code.in_port(port.clone()).caused_by(cause)
+            })?;
         }
         let message_type = evaluation
             .message_type
@@ -1820,58 +1860,25 @@ impl Inferences {
         Ok((message_type, evaluation.certain))
     }
 
-    /// Find the ports whose own errors left `port` without a usable inference.
+    /// Find the port where the error of `port` started.
     ///
-    /// An error spreads to every port that depends on the failed one, so the
-    /// error reported for a port may have started anywhere upstream of it. This
-    /// follows the failed dependencies back to the ports where the errors
-    /// started: those that failed during setup, and those that failed while
-    /// all of their own dependencies were fine.
-    fn error_causes(&self, port: &PortRef, metadata: &dyn MetadataAccess) -> Vec<PortRef> {
-        let context = ConstraintContext {
-            inferences: self,
-            metadata,
-            certain: None,
-        };
-        let failed = |port: &PortRef| {
-            !self
-                .get_evaluation(port)
-                .is_ok_and(|evaluation| evaluation.error.is_none())
-        };
-
-        let mut causes = Vec::new();
-        let mut visited = HashSet::from([port.clone()]);
-        let mut queue = vec![port.clone()];
-        while let Some(next) = queue.pop() {
-            let Ok(evaluation) = self.get_evaluation(&next) else {
-                causes.push(next);
-                continue;
+    /// A port that fails because one of its dependencies failed remembers that
+    /// dependency, so following them leads back to the port whose own error
+    /// spread this far. This is `None` when the error started at `port`, or
+    /// when the failures lead around in a loop.
+    fn error_cause(&self, port: &PortRef) -> Option<PortRef> {
+        let mut cause = port;
+        let mut visited = HashSet::from([port]);
+        while let Ok(evaluation) = self.get_evaluation(cause) {
+            let Some(dependency) = evaluation.failed_dependency.as_ref() else {
+                break;
             };
-            if evaluation.error.is_none() {
-                continue;
+            if !visited.insert(dependency) {
+                return None;
             }
-
-            let failed_dependencies: SmallVec<[PortRef; 8]> = evaluation
-                .constraint
-                .iter()
-                .flat_map(|constraint| constraint.dependencies(&context))
-                .filter(|dependency| failed(dependency))
-                .collect();
-            if failed_dependencies.is_empty() {
-                causes.push(next);
-                continue;
-            }
-
-            for dependency in failed_dependencies {
-                if visited.insert(dependency.clone()) {
-                    queue.push(dependency);
-                }
-            }
+            cause = dependency;
         }
-
-        causes.sort();
-        causes.dedup();
-        causes
+        (cause != port).then(|| cause.clone())
     }
 
     fn resolved_type(&self, port: &PortRef) -> Result<usize, DiagramErrorCode> {
@@ -2588,18 +2595,56 @@ mod tests {
             crate::DiagramErrorCode::NotUnzippable(_)
         ));
         assert_eq!(unzip_error.context.port(), Some(&unzip));
-        assert!(unzip_error.context.causes().is_empty());
+        assert_eq!(unzip_error.context.cause(), None);
 
         // Every port downstream of the unzip fails because of it, however far
         // the failure has spread.
         for port in [&unzip_output, &clone, &clone_output] {
             let error = error_of(port);
             assert_eq!(error.context.port(), Some(port));
-            assert_eq!(
-                error.context.causes(),
-                std::slice::from_ref(&unzip),
-                "{port}"
-            );
+            assert_eq!(error.context.cause(), Some(&unzip), "{port}");
+        }
+    }
+
+    #[test]
+    fn infer_port_error_causes_ignore_downstream_dependencies() {
+        // The first fork_clone has no incoming connection. It may still learn
+        // its type from the second one downstream, but that is not why it
+        // failed, so the trace must not stop at the second one.
+        let fixture = DiagramTestFixture::new();
+        let diagram = Diagram::from_json(json!({
+            "version": "0.1.0",
+            "start": "source",
+            "ops": {
+                "source": { "type": "node", "builder": "multiply3", "next": { "builtin": "terminate" } },
+                "first": { "type": "fork_clone", "next": ["second"] },
+                "second": { "type": "fork_clone", "next": [{ "builtin": "terminate" }] }
+            }
+        }))
+        .unwrap();
+        let first: PortRef = (&NextOperation::Name("first".into())).into();
+        let second: PortRef = (&NextOperation::Name("second".into())).into();
+        let second_output: PortRef = output_ref(&"second".into()).next_index(0).into();
+        let ports = [first.clone(), second.clone(), second_output.clone()];
+        let inference = diagram
+            .infer_message_types_for_ports_individually(
+                &fixture.registry,
+                InferenceBoundaryConditions::json_messages(&fixture.registry, []).unwrap(),
+                ports,
+            )
+            .unwrap();
+        let error_of = |port: &PortRef| inference[port][0].as_ref().unwrap_err();
+
+        let first_error = error_of(&first);
+        assert!(matches!(
+            first_error.code,
+            crate::DiagramErrorCode::NoConnection(_)
+        ));
+        assert_eq!(first_error.context.cause(), None);
+
+        for port in [&second, &second_output] {
+            let error = error_of(port);
+            assert_eq!(error.context.cause(), Some(&first), "{port}");
         }
     }
 

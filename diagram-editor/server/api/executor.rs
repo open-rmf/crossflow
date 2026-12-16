@@ -167,8 +167,10 @@ impl CompatibilityResult {
         }
     }
 
-    /// Point at the parts of the diagram involved in `error`, leaving out the
-    /// ports of the connection being checked.
+    /// Point at the parts of the diagram involved in `error`: where it was
+    /// detected, the port whose error caused it, and every operation of a
+    /// circular redirect. The ports of the connection being checked are left
+    /// out.
     fn related_to<'a>(
         mut self,
         error: Option<&DiagramError>,
@@ -178,58 +180,21 @@ impl CompatibilityResult {
             return self;
         };
         let connection_ports: Vec<_> = connection_ports.into_iter().collect();
-        let mut related_ports = Vec::new();
-        collect_error_ports(error, &mut related_ports);
+        let mut related_ports: Vec<PortRef> = error
+            .context
+            .port()
+            .into_iter()
+            .chain(error.context.cause())
+            .cloned()
+            .collect();
+        if let DiagramErrorCode::CircularRedirect(operations) = &error.code {
+            related_ports.extend(operations.iter().cloned().map(PortRef::from));
+        }
         related_ports.retain(|port| !connection_ports.contains(&port));
         related_ports.sort();
         related_ports.dedup();
         self.related_ports = related_ports;
         self
-    }
-}
-
-/// Collect every port that an error refers to: where it was detected, the
-/// ports whose errors caused it, and any ports named by its error code.
-fn collect_error_ports(error: &DiagramError, ports: &mut Vec<PortRef>) {
-    ports.extend(error.context.port().cloned());
-    ports.extend(error.context.causes().iter().cloned());
-    collect_error_code_ports(&error.code, ports);
-}
-
-fn collect_error_code_ports(code: &DiagramErrorCode, ports: &mut Vec<PortRef>) {
-    match code {
-        DiagramErrorCode::DuplicateInputsCreated(operation)
-        | DiagramErrorCode::DuplicateBuffersCreated(operation)
-        | DiagramErrorCode::NoConnection(operation)
-        | DiagramErrorCode::UnknownOperation(operation)
-        | DiagramErrorCode::InvalidOperation(operation) => {
-            ports.push(operation.clone().into());
-        }
-        DiagramErrorCode::UnknownPort(port)
-        | DiagramErrorCode::CannotInferType(port)
-        | DiagramErrorCode::MessageTypeNotInferred(port) => {
-            ports.push(port.clone());
-        }
-        DiagramErrorCode::CircularRedirect(operations) => {
-            ports.extend(operations.iter().cloned().map(PortRef::from));
-        }
-        DiagramErrorCode::BuildHalted { reasons } => {
-            for (operation, reason) in reasons {
-                ports.push(operation.clone().into());
-                collect_error_code_ports(reason, ports);
-            }
-        }
-        DiagramErrorCode::MessageTypeInferenceFailure(failure) => {
-            ports.extend(failure.no_valid_choice.iter().cloned());
-            ports.extend(
-                failure
-                    .ambiguous_choice
-                    .iter()
-                    .map(|(port, _)| port.clone()),
-            );
-        }
-        DiagramErrorCode::NestedError(error) => collect_error_ports(error, ports),
-        _ => {}
     }
 }
 
@@ -1586,6 +1551,102 @@ mod compatibility_tests {
                     .get("relatedPorts")
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn compatibility_traces_errors_past_downstream_dependencies() {
+        // The first fork_clone has no incoming connection. It may still learn
+        // its type from the second one downstream, but that is not why it
+        // failed, so the trace must not stop at the second one.
+        let diagram = Diagram::from_json(json!({
+            "version": "0.1.0",
+            "start": "source",
+            "ops": {
+                "source": { "type": "node", "builder": "json_identity", "next": { "builtin": "terminate" } },
+                "first": { "type": "fork_clone", "next": ["second"] },
+                "second": { "type": "fork_clone", "next": [{ "builtin": "terminate" }] }
+            }
+        }))
+        .unwrap();
+        let second_output: PortRef = output_ref(&"second".into()).next_index(0).into();
+        let result = check_compatibility_request(
+            &test_registry(),
+            CompatibilityRequest {
+                diagram,
+                connections: vec![connection(
+                    "second",
+                    second_output,
+                    OperationRef::Terminate(Default::default()).into(),
+                )],
+            },
+        );
+        assert_eq!(result.status, Unknown, "{}", result.reason);
+        assert_eq!(
+            result.related_ports,
+            [input_port("first")],
+            "{}",
+            result.reason
+        );
+    }
+
+    #[test]
+    fn compatibility_points_to_the_buffer_that_a_consumer_cannot_use() {
+        let mut registry = test_registry();
+        registry
+            .register_node_builder(
+                NodeBuilderOptions::new("join_bool"),
+                |builder: &mut Builder, _: ()| {
+                    builder.create_map_block(|_: Vec<bool>| JsonMessage::Null)
+                },
+            )
+            .with_join();
+        for (mut ops, status, cause) in [
+            // The join needs bool buffers, so the i64 buffer is the problem.
+            (
+                json!({
+                    "source": { "type": "node", "builder": "json_to_i64", "next": "buffer" }
+                }),
+                Incompatible,
+                input_port("buffer"),
+            ),
+            // The buffer has no type because the unzip in front of it fails,
+            // so the problem is the unzip.
+            (
+                json!({
+                    "source": { "type": "node", "builder": "json_to_i64", "next": "broken" },
+                    "broken": { "type": "unzip", "next": ["buffer"] }
+                }),
+                Unknown,
+                input_port("broken"),
+            ),
+        ] {
+            ops["buffer"] = json!({ "type": "buffer" });
+            ops["consumer"] = json!({ "type": "join", "buffers": ["buffer"], "next": "target" });
+            ops["target"] = json!({
+                "type": "node",
+                "builder": "join_bool",
+                "next": { "builtin": "terminate" }
+            });
+            let diagram = Diagram::from_json(json!({
+                "version": "0.1.0",
+                "start": "source",
+                "ops": ops
+            }))
+            .unwrap();
+            let result = check_compatibility_request(
+                &registry,
+                CompatibilityRequest {
+                    diagram,
+                    connections: vec![connection(
+                        "consumer-output",
+                        output_port("consumer"),
+                        input_port("target"),
+                    )],
+                },
+            );
+            assert_eq!(result.status, status, "{}", result.reason);
+            assert_eq!(result.related_ports, [cause], "{}", result.reason);
         }
     }
 

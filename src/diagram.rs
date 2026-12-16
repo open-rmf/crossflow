@@ -920,22 +920,16 @@ impl DiagramError {
         Self {
             context: DiagramErrorContext {
                 port_id: Some(port_id.into()),
-                causes: Vec::new(),
+                cause: None,
             },
             code,
         }
     }
 
-    /// Record the ports elsewhere in the diagram whose own errors led to this
-    /// error. The port where this error was detected is never listed as one of
-    /// its causes.
-    pub fn caused_by(mut self, causes: impl IntoIterator<Item = PortRef>) -> Self {
-        let port_id = self.context.port_id.as_ref();
-        self.context
-            .causes
-            .extend(causes.into_iter().filter(|cause| Some(cause) != port_id));
-        self.context.causes.sort();
-        self.context.causes.dedup();
+    /// Record the port elsewhere in the diagram whose own error led to this
+    /// error. The port where this error was detected is never its cause.
+    fn caused_by(mut self, cause: Option<PortRef>) -> Self {
+        self.context.cause = cause.filter(|cause| self.context.port_id.as_ref() != Some(cause));
         self
     }
 }
@@ -958,7 +952,7 @@ impl<T> WithContext for Result<T, DiagramErrorCode> {
 #[derive(Default, Debug)]
 pub struct DiagramErrorContext {
     port_id: Option<PortRef>,
-    causes: Vec<PortRef>,
+    cause: Option<PortRef>,
 }
 
 impl DiagramErrorContext {
@@ -967,11 +961,11 @@ impl DiagramErrorContext {
         self.port_id.as_ref()
     }
 
-    /// Ports elsewhere in the diagram whose own errors led to this error. This
-    /// is empty when the error originated where it was detected, or when its
-    /// cause is not known.
-    pub fn causes(&self) -> &[PortRef] {
-        &self.causes
+    /// The port elsewhere in the diagram whose own error led to this error.
+    /// This is `None` when the error started where it was detected, or when
+    /// its cause is not known.
+    pub fn cause(&self) -> Option<&PortRef> {
+        self.cause.as_ref()
     }
 }
 
