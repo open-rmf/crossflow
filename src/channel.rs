@@ -739,11 +739,9 @@ mod tests {
         // extra time in some environments, so we give it an extra long timeout.
         // If you see this test failing, first check whether the timeout is
         // being hit.
-        let result = context.try_resolve_request(
-            values.clone(),
-            workflow,
-            Duration::from_secs(60),
-        ).unwrap();
+        let result = context
+            .try_resolve_request(values.clone(), workflow, Duration::from_secs(60))
+            .unwrap();
         assert_eq!(result.0, 0);
         assert_eq!(result.1, vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(result.2, values.2);
