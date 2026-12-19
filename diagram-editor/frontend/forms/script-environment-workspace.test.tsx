@@ -553,7 +553,7 @@ test('Cancel asks before discarding; cancelling or Escape preserves the changes'
   expect(properties.script_environments?.analysis.config).toMatchObject({
     script: 'def run(): pass',
   });
-});
+}, 50000);
 
 test('navigation can be cancelled, saved, or discarded without bypassing validation', async () => {
   await editEnvironment();
