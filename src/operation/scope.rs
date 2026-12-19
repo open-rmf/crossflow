@@ -332,9 +332,6 @@ struct ScopedSessionStorage(SmallVec<[ScopedSession; 8]>);
 
 pub(crate) fn is_scope(entity: Entity, world: &World) -> bool {
     world.get::<ScopedSessionStorage>(entity).is_some()
-        || world.get::<ScopeEndpoints>(entity).is_some()
-        || world.get::<ScopeContents>(entity).is_some()
-        || world.get::<ExitTargetStorage>(entity).is_some()
 }
 
 pub(crate) fn find_parent_session_in_scope(

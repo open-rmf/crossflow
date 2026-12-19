@@ -645,7 +645,7 @@ fn is_session(entity: Entity, world: &World) -> bool {
 }
 
 fn resolve_broken_target(mut entity: Entity, world: &World) -> CancelTarget {
-    let mut visited: SmallVec<[Entity; 4]> = SmallVec::new();
+    let mut visited: SmallVec<[Entity; 16]> = SmallVec::new();
     loop {
         if let Some(scope) = world.get::<InScope>(entity).map(|s| s.scope()) {
             // The broken operation is within a scope, so cancel the whole scope.
