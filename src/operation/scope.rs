@@ -25,8 +25,8 @@ use crate::{
     OperationRoster, OperationSetup, OperationType, OrBroken, ReachabilityResult, Reachable,
     RequestId, RouteSource, RouteTarget, Routing, ScopeSettings, SessionStatus, SingleInputStorage,
     SingleTargetStorage, StreamEffect, StreamRequest, StreamTarget, StreamTargetMap,
-    UnhandledErrors, Unreachability, UnusedTarget, check_reachability, execute_operation,
-    is_downstream_of, output_port,
+    UnhandledErrors, Unreachability, UnusedTarget, check_reachability,
+    escalate_broken_session_cancel, execute_operation, is_downstream_of, output_port,
 };
 
 #[cfg(feature = "trace")]
@@ -329,6 +329,67 @@ impl ScopedSessionStatus {
 
 #[derive(Component, Default, Debug)]
 struct ScopedSessionStorage(SmallVec<[ScopedSession; 8]>);
+
+pub(crate) fn is_scope(entity: Entity, world: &World) -> bool {
+    world.get::<ScopedSessionStorage>(entity).is_some()
+        || world.get::<ScopeEndpoints>(entity).is_some()
+        || world.get::<ScopeContents>(entity).is_some()
+        || world.get::<ExitTargetStorage>(entity).is_some()
+}
+
+pub(crate) fn find_parent_session_in_scope(
+    scope: Entity,
+    scoped_session: Entity,
+    world: &World,
+) -> Option<Entity> {
+    if let Some(storage) = world.get::<ScopedSessionStorage>(scope) {
+        if let Some(pair) = storage
+            .0
+            .iter()
+            .find(|pair| pair.scoped_session == scoped_session)
+        {
+            return Some(pair.parent_session);
+        }
+    }
+
+    world
+        .get::<ExitTargetStorage>(scope)
+        .and_then(|exits| exits.map.get(&scoped_session))
+        .map(|exit| exit.parent_session)
+}
+
+pub(crate) fn collect_scope_parent_sessions(
+    scope: Entity,
+    world: &mut World,
+    mut out: impl FnMut(Entity),
+) {
+    if let Some(storage) = world.get::<ScopedSessionStorage>(scope) {
+        for pair in &storage.0 {
+            out(pair.parent_session);
+        }
+    }
+
+    if let Some(exits) = world.get::<ExitTargetStorage>(scope) {
+        for exit in exits.map.values() {
+            out(exit.parent_session);
+        }
+    }
+
+    // Even if `scope` itself was despawned or lost its storage components, any
+    // still-living scoped sessions retain a `SessionOfScope` pointing at it
+    // along with their parent session link.
+    let mut query = world.query::<(&SessionOfScope, Option<&ParentSession>, Option<&ChildOf>)>();
+    for (session_of_scope, parent, child_of) in query.iter(world) {
+        if session_of_scope.scope() == scope {
+            if let Some(parent) = parent
+                .map(ParentSession::get)
+                .or_else(|| child_of.map(ChildOf::parent))
+            {
+                out(parent);
+            }
+        }
+    }
+}
 
 #[derive(Component, Default)]
 pub struct ScopeContents {
@@ -1071,22 +1132,39 @@ fn receive_cancel(
 
     // We need to cancel all sessions. This is usually because a workflow
     // is fundamentally broken.
-    let all_scoped_sessions: SmallVec<[Entity; 16]> = world
+    let all_scoped_sessions: SmallVec<[(Entity, Entity); 16]> = world
         .get::<ScopedSessionStorage>(source)
         .or_broken()?
         .0
         .iter()
-        .map(|p| p.scoped_session)
+        .map(|p| (p.scoped_session, p.parent_session))
         .collect();
 
-    for scoped_session in all_scoped_sessions {
-        if let Err(error) = cancel_one(scoped_session, source, cancellation.clone(), world, roster)
+    let mut failed_sessions: SmallVec<[(Entity, Entity, Option<Backtrace>); 4]> = SmallVec::new();
+    for (scoped_session, parent_session) in all_scoped_sessions {
+        if let Err(OperationError::Broken(backtrace)) =
+            cancel_one(scoped_session, source, cancellation.clone(), world, roster)
         {
-            world
-                .get_resource_or_insert_with(UnhandledErrors::default)
-                .operations
-                .push(error);
+            failed_sessions.push((scoped_session, parent_session, backtrace));
         }
+    }
+
+    for (scoped_session, parent_session, backtrace) in &failed_sessions {
+        if failed_sessions.iter().any(|(s, _, _)| s == parent_session) {
+            // The parent session also failed in this same scope (e.g. a
+            // recursive workflow) and is already being escalated to its own
+            // parent.
+            continue;
+        }
+        escalate_broken_session_cancel(
+            source,
+            *scoped_session,
+            *parent_session,
+            backtrace.clone(),
+            cancellation.clone(),
+            world,
+            roster,
+        );
     }
 
     Ok(())
@@ -1100,6 +1178,7 @@ fn cancel_one(
     roster: &mut OperationRoster,
 ) -> OperationResult {
     let mut cleanup_id = None;
+    let mut has_matching_session = false;
     let relevant_scoped_sessions = world
         .get_mut::<ScopedSessionStorage>(scope)
         .or_broken()?
@@ -1110,6 +1189,7 @@ fn cancel_one(
         // be able to tell without checking against both.
         .filter(|pair| pair.scoped_session == session || pair.parent_session == session)
         .filter_map(|p| {
+            has_matching_session = true;
             if p.status.to_cancelled() {
                 cleanup_id = Some(p.request_id);
                 Some(p.scoped_session)
@@ -1136,6 +1216,18 @@ fn cancel_one(
             world,
             roster,
         )?;
+    } else if has_matching_session {
+        // The session is already terminating, cleaning up, or cancelled.
+        // Verify that the scope can still finish cleaning it up; if its
+        // cleanup endpoint is gone, report it as broken so cancellation can
+        // escalate to the parent session instead of hanging indefinitely.
+        let finish_cleanup = world
+            .get::<ScopeEndpoints>(scope)
+            .or_broken()?
+            .finish_scope_cleanup;
+        world
+            .get::<AwaitingCleanupStorage>(finish_cleanup)
+            .or_broken()?;
     }
 
     Ok(())
@@ -1512,6 +1604,12 @@ fn cleanup_entire_scope(
         .get::<ScopeEndpoints>()
         .or_broken()?
         .finish_scope_cleanup;
+    // Check that the cleanup endpoint is still usable even if every session is
+    // already marked as cleaning, otherwise callers would wait forever for a
+    // cleanup notification that can never arrive.
+    world
+        .get::<AwaitingCleanupStorage>(finish_cleanup_workflow)
+        .or_broken()?;
 
     for scoped_session in relevant_scoped_sessions {
         if world
@@ -1563,15 +1661,20 @@ fn cleanup_entire_scope(
                 .add_cleanup(cleanup.cleanup_id, nodes.clone());
 
             for node in nodes.iter() {
-                OperationCleanup::new(
+                let mut node_cleanup = OperationCleanup::new(
                     scope,
                     *node,
                     scoped_session,
                     cleanup.cleanup_id,
                     world,
                     roster,
-                )
-                .clean();
+                );
+                if !node_cleanup.clean() {
+                    // The node has no cleanup handler or its cleanup failed
+                    // (e.g. it was despawned or broken), so it will never
+                    // report back. Mark it cleaned so the scope does not hang.
+                    node_cleanup.notify_cleaned()?;
+                }
             }
         }
 
@@ -1947,6 +2050,8 @@ fn cleanup_workflow_session_disposal_listener(
 fn cleanup_workflow_session_cancel(cancel: Cancel) -> OperationResult {
     // This isn't something we expect to see, but the best we can do is forward
     // the cancellation to the child sessions.
+    let mut forwarded = false;
+    let mut child_broken = None;
     if let Some(operations) = cancel.world.get::<Children>(cancel.target) {
         let operations: SmallVec<[Entity; 8]> = operations.iter().cloned().collect();
         for op in operations {
@@ -1954,15 +2059,57 @@ fn cleanup_workflow_session_cancel(cancel: Cancel) -> OperationResult {
                 continue;
             };
 
-            on_cancel(Cancel {
+            forwarded = true;
+            if let Err(OperationError::Broken(backtrace)) = on_cancel(Cancel {
                 target: op,
                 session: Some(cancel.target),
                 cancellation: cancel.cancellation.clone(),
                 world: cancel.world,
                 roster: cancel.roster,
             })
-            .ignore_not_ready()?;
+            .ignore_not_ready()
+            {
+                child_broken.get_or_insert((op, backtrace));
+            }
         }
+    }
+
+    if !forwarded || child_broken.is_some() {
+        // No child session could handle the cancellation (or one was broken),
+        // so notify the scope's finish_cleanup endpoint directly so the parent
+        // scope is not left waiting indefinitely. If the scope or its cleanup
+        // endpoint is itself gone, return the broken error so cancellation
+        // escalates to the parent session.
+        let mut cancellation = cancel.cancellation;
+        if let Some((node, backtrace)) = child_broken {
+            cancellation
+                .while_cancelling
+                .push(crate::Broken { node, backtrace }.into());
+        }
+        let begin_cleanup = cancel
+            .world
+            .get::<SessionOfScope>(cancel.target)
+            .or_broken()?
+            .scope();
+        let cleanup_for_scope = cancel
+            .world
+            .get::<CleanupForScope>(begin_cleanup)
+            .or_broken()?
+            .0;
+        let finish_cleanup = cancel
+            .world
+            .get::<ScopeEndpoints>(cleanup_for_scope)
+            .or_broken()?
+            .finish_scope_cleanup;
+        let on_cancel = cancel.world.get::<OnCancel>(finish_cleanup).or_broken()?.0;
+        on_cancel(Cancel {
+            target: finish_cleanup,
+            session: Some(cancel.target),
+            cancellation,
+            world: cancel.world,
+            roster: cancel.roster,
+        })
+        .ignore_not_ready()?;
     }
 
     Ok(())

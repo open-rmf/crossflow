@@ -42,14 +42,14 @@ impl WorkflowHooks {
         };
         let scope = workflow.scope;
 
-        OperationCleanup {
+        let is_cleaning = OperationCleanup {
             source: scope,
             cleanup: clean.cleanup,
             world: clean.world,
             roster: clean.roster,
         }
         .clean();
-        Ok(false)
+        Ok(!is_cleaning)
     }
 
     pub(crate) fn is_reachable(reachability: &mut OperationReachability) -> ReachabilityResult {
