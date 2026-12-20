@@ -29,12 +29,12 @@ use smallvec::smallvec;
 use std::sync::Arc;
 
 use crate::{
-    Broken, Cancel, Cancellable, Cancellation, Cleanup, CleanupContents, DeferredRoster, Detached,
-    DisposalInformation, DisposalListener, DisposalUpdate, FinalizeCleanup, FinalizeCleanupRequest,
-    ManageCancellation, ManageSession, OnCancel, OperationCleanup, OperationError,
-    OperationExecuteStorage, OperationRequest, OperationResult, OperationRoster, OperationSetup,
-    OperationType, OrBroken, RequestId, SessionStatus, SetupFailure, UnhandledErrors, UnusedTarget,
-    UnusedTargetDrop,
+    Broken, Cancel, CancelFailure, Cancellable, Cancellation, Cleanup, CleanupContents,
+    DeferredRoster, Detached, DisposalInformation, DisposalListener, DisposalUpdate,
+    FinalizeCleanup, FinalizeCleanupRequest, ManageCancellation, ManageSession, OnCancel,
+    OperationCleanup, OperationError, OperationExecuteStorage, OperationRequest, OperationResult,
+    OperationRoster, OperationSetup, OperationType, OrBroken, RequestId, SessionStatus,
+    SetupFailure, UnhandledErrors, UnusedTarget, UnusedTargetDrop,
 };
 
 #[cfg(feature = "trace")]
@@ -124,28 +124,53 @@ pub(crate) fn finalize_series_cancel(
     world: &mut World,
     roster: &mut OperationRoster,
 ) -> OperationResult {
-    if let Some(operations) = world.get::<SequenceInSeries>(series) {
-        if let Some(last_op) = operations.last().cloned() {
-            if let Some(on_cancel) = world.get::<OnCancel>(last_op).map(|c| c.0) {
-                let r = on_cancel(Cancel {
-                    target: last_op,
-                    session: Some(series),
-                    cancellation,
-                    world,
-                    roster,
-                });
+    let mut delivery_error = None;
+    match world.get::<SequenceInSeries>(series) {
+        Some(operations) => {
+            if let Some(last_op) = operations.last().cloned() {
+                if let Some(on_cancel) = world.get::<OnCancel>(last_op).map(|c| c.0) {
+                    let r = on_cancel(Cancel {
+                        target: last_op,
+                        session: Some(series),
+                        cancellation: cancellation.clone(),
+                        world,
+                        roster,
+                    });
 
-                if let Err(OperationError::Broken(backtrace)) = r {
-                    world
-                        .get_resource_or_init::<UnhandledErrors>()
-                        .broken
-                        .push(Broken {
-                            node: last_op,
-                            backtrace,
-                        });
+                    if let Err(error) = r {
+                        if let OperationError::Broken(backtrace) = &error {
+                            world
+                                .get_resource_or_init::<UnhandledErrors>()
+                                .broken
+                                .push(Broken {
+                                    node: last_op,
+                                    backtrace: backtrace.clone(),
+                                });
+                        }
+                        delivery_error = Some((last_op, error));
+                    }
+                } else if world.get_entity(last_op).is_err() {
+                    delivery_error =
+                        Some((last_op, OperationError::Broken(Some(Backtrace::new()))));
                 }
-            };
+            }
         }
+        None => {
+            delivery_error = Some((series, OperationError::Broken(Some(Backtrace::new()))));
+        }
+    }
+
+    if let Some((target_to_cancel, error)) = delivery_error {
+        world
+            .get_resource_or_init::<UnhandledErrors>()
+            .cancellations
+            .push(CancelFailure {
+                error,
+                source: None,
+                target_to_cancel,
+                session_to_cancel: Some(series),
+                cancellation,
+            });
     }
 
     #[cfg(feature = "trace")]
@@ -154,7 +179,58 @@ pub(crate) fn finalize_series_cancel(
     }
 
     world.despawn_session(series);
+    roster.purge(series);
+    roster.cleanup_finished.retain(|c| c.cleaner != series);
     Ok(())
+}
+
+/// Best-effort fallback when a series session's own `OnCancel` is missing or
+/// failed (for example, when cleanup-tracking components were removed).
+/// Attempts to deliver `cancellation` directly to the series' terminal
+/// operation, despawns the series, and returns `true` if the terminal operation
+/// accepted the cancellation.
+pub(crate) fn try_force_finalize_series_cancel(
+    series: Entity,
+    cancellation: Cancellation,
+    world: &mut World,
+    roster: &mut OperationRoster,
+) -> bool {
+    let last_op = world
+        .get::<SequenceInSeries>(series)
+        .and_then(|ops| ops.last().copied())
+        .filter(|op| *op != series);
+
+    let delivered = if let Some(last_op) = last_op
+        && let Some(on_cancel) = world.get::<OnCancel>(last_op).map(|c| c.0)
+    {
+        match on_cancel(Cancel {
+            target: last_op,
+            session: Some(series),
+            cancellation,
+            world,
+            roster,
+        }) {
+            Ok(()) => true,
+            Err(OperationError::Broken(backtrace)) => {
+                world
+                    .get_resource_or_init::<UnhandledErrors>()
+                    .broken
+                    .push(Broken {
+                        node: last_op,
+                        backtrace,
+                    });
+                false
+            }
+            Err(OperationError::NotReady) => false,
+        }
+    } else {
+        false
+    };
+
+    world.despawn_session(series);
+    roster.purge(series);
+    roster.cleanup_finished.retain(|c| c.cleaner != series);
+    delivered
 }
 
 fn series_session_disposal_listener(
@@ -328,10 +404,21 @@ pub(crate) fn cancel_series(cancel: Cancel) -> OperationResult {
             source: session,
             seq: 0,
         };
-        world
-            .get_mut::<CleanupContents>(session)
-            .or_broken()?
-            .add_cleanup(cleanup_id, smallvec![progress]);
+        // Verify all components needed to track and finalize cleanup exist
+        // before starting it, so we never queue a cleanup notification that
+        // cannot be finalized.
+        let already_dropped_at_progress = matches!(
+            world.get::<SessionStatus>(session).or_broken()?,
+            SessionStatus::Dropped { stop_at, .. } if *stop_at == progress
+        );
+        world.get::<FinalizeCleanup>(session).or_broken()?;
+        let mut cleanup_contents = world.get_mut::<CleanupContents>(session).or_broken()?;
+        if already_dropped_at_progress && !cleanup_contents.is_awaiting(&cleanup_id) {
+            // Cleanup for this progress point already finished and its
+            // finalization is queued in the roster.
+            return Ok(());
+        }
+        cleanup_contents.add_cleanup(cleanup_id, smallvec![progress]);
 
         // Attempt to cleanup the in-progress operation, in case it is long-running
         let is_cleaning =

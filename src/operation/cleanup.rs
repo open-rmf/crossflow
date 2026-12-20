@@ -61,8 +61,9 @@ impl<'a> OperationCleanup<'a> {
 
     /// Instruct the operation `node` to clean itself for `session`.
     ///
-    /// Returns true/false based on whether the operation has any cleanup
-    /// capabilities.
+    /// Returns `true` if the operation has cleanup capabilities and started
+    /// cleaning without error, or `false` if it will not report cleanup
+    /// completion (because it has no handler or its handler failed).
     pub fn clean(&mut self) -> bool {
         let Some(cleanup) = self.world.get::<OnCleanup>(self.source) else {
             return false;
@@ -79,6 +80,7 @@ impl<'a> OperationCleanup<'a> {
                 .get_resource_or_insert_with(UnhandledErrors::default)
                 .operations
                 .push(error);
+            return false;
         }
 
         true
@@ -154,6 +156,10 @@ impl CleanupContents {
 
     pub fn add_cleanup(&mut self, cleanup_id: RequestId, nodes: SmallVec<[Entity; 16]>) {
         self.awaiting_cleanup.insert(cleanup_id, nodes);
+    }
+
+    pub(crate) fn is_awaiting(&self, cleanup_id: &RequestId) -> bool {
+        self.awaiting_cleanup.contains_key(cleanup_id)
     }
 
     pub fn register_cleanup_of_node(&mut self, cleanup_id: RequestId, node: Entity) -> bool {
