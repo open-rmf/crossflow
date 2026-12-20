@@ -657,16 +657,8 @@ mod tests {
         let floats: Vec<f32> = vec![1.1, 0.3, 2.2, 3.4, -10.0, 5.0];
         let string = String::from("hello");
 
-        // Due to unpredictable OS thread scheduler behavior, this test may take
-        // extra time in some environments, so we give it an extra long timeout.
-        // If you see this test failing, first check whether the timeout is
-        // being hit.
-        let result = context.try_resolve_request(
-            (integers, floats, string),
-            workflow,
-            Duration::from_secs(60),
-        );
-        assert!(result.unwrap() > 4);
+        let result = context.resolve_request((integers, floats, string), workflow);
+        assert!(result > 4);
     }
 
     #[test]
@@ -735,13 +727,7 @@ mod tests {
 
         let values = (5, vec![0, 1, 2, 3, 4], String::from("hello"));
 
-        // Due to unpredictable OS thread scheduler behavior, this test may take
-        // extra time in some environments, so we give it an extra long timeout.
-        // If you see this test failing, first check whether the timeout is
-        // being hit.
-        let result = context
-            .try_resolve_request(values.clone(), workflow, Duration::from_secs(60))
-            .unwrap();
+        let result = context.resolve_request(values.clone(), workflow);
         assert_eq!(result.0, 0);
         assert_eq!(result.1, vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(result.2, values.2);
