@@ -545,9 +545,7 @@ mod tests {
         }))
         .unwrap();
 
-        let result: Result<(), String> = fixture
-            .spawn_and_run_with_conditions(&diagram, input_messages, Duration::from_secs(2))
-            .unwrap();
+        let result: Result<(), String> = fixture.spawn_and_run(&diagram, input_messages).unwrap();
         result.unwrap();
     }
 
