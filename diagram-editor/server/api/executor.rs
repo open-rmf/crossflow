@@ -111,6 +111,11 @@ pub struct CompatibilityResult {
     pub source_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_type: Option<String>,
+    /// Ports outside of the checked connection that are involved in the
+    /// reason, such as the ports where an error started. The editor highlights
+    /// their operations so users can find problems elsewhere in the diagram.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_ports: Vec<PortRef>,
 }
 
 impl CompatibilityResult {
@@ -122,6 +127,7 @@ impl CompatibilityResult {
             provisional: false,
             source_type: None,
             target_type: None,
+            related_ports: Vec::new(),
         }
     }
 
@@ -139,6 +145,7 @@ impl CompatibilityResult {
             provisional: false,
             source_type,
             target_type,
+            related_ports: Vec::new(),
         }
     }
 
@@ -158,6 +165,36 @@ impl CompatibilityResult {
                 target_type,
             )
         }
+    }
+
+    /// Point at the parts of the diagram involved in `error`: where it was
+    /// detected, the port whose error caused it, and every operation of a
+    /// circular redirect. The ports of the connection being checked are left
+    /// out.
+    fn related_to<'a>(
+        mut self,
+        error: Option<&DiagramError>,
+        connection_ports: impl IntoIterator<Item = &'a PortRef>,
+    ) -> Self {
+        let Some(error) = error else {
+            return self;
+        };
+        let connection_ports: Vec<_> = connection_ports.into_iter().collect();
+        let mut related_ports: Vec<PortRef> = error
+            .context
+            .port()
+            .into_iter()
+            .chain(error.context.cause())
+            .cloned()
+            .collect();
+        if let DiagramErrorCode::CircularRedirect(operations) = &error.code {
+            related_ports.extend(operations.iter().cloned().map(PortRef::from));
+        }
+        related_ports.retain(|port| !connection_ports.contains(&port));
+        related_ports.sort();
+        related_ports.dedup();
+        self.related_ports = related_ports;
+        self
     }
 }
 
@@ -268,10 +305,11 @@ fn check_connections(
         .map(|connection| match &inference {
             Ok(inference) => check_connection(registry, connection, inference),
             Err(error) => CompatibilityResult::terminal(
-                connection.id,
+                connection.id.clone(),
                 CompatibilityStatus::Unknown,
                 error.to_string(),
-            ),
+            )
+            .related_to(Some(error), connection.ports()),
         })
         .collect();
     CompatibilityResponse { results }
@@ -313,10 +351,11 @@ fn check_connection(
                         | DiagramErrorCode::InvalidOperation(_)
                 ) {
                     return CompatibilityResult::terminal(
-                        connection.id,
+                        connection.id.clone(),
                         CompatibilityStatus::Incompatible,
                         err.to_string(),
-                    );
+                    )
+                    .related_to(Some(err), focus_ports.iter().copied());
                 }
                 let provisional = is_missing_context_error(err);
                 let reason = if provisional {
@@ -324,12 +363,13 @@ fn check_connection(
                 } else {
                     err.to_string()
                 };
-                unknown.get_or_insert((reason, provisional));
+                unknown.get_or_insert((reason, provisional, Some(err)));
             }
             Ok((_, false)) => {
                 unknown.get_or_insert((
                     "Inferred message types still depend on unresolved ports".to_string(),
                     true,
+                    None,
                 ));
             }
             Ok(_) => {}
@@ -385,7 +425,7 @@ fn check_connection(
                     );
                 }
                 Err(error) => {
-                    unknown.get_or_insert((error.to_string(), false));
+                    unknown.get_or_insert((error.to_string(), false, None));
                 }
             }
         }
@@ -399,17 +439,18 @@ fn check_connection(
     };
     let source_type_name = type_names(&source_types);
     let target_type_name = type_names(&target_types);
-    if let Some((reason, provisional)) = unknown {
+    if let Some((reason, provisional, error)) = unknown {
         return CompatibilityResult {
             provisional,
             ..CompatibilityResult::with_types(
-                connection.id,
+                connection.id.clone(),
                 CompatibilityStatus::Unknown,
                 reason,
                 source_type_name,
                 target_type_name,
             )
-        };
+        }
+        .related_to(error, focus_ports.iter().copied());
     }
 
     if connection.source_port.is_none() || connection.target_port.is_none() {
@@ -1435,6 +1476,198 @@ mod compatibility_tests {
             assert_eq!(results[1].status, Unknown);
             assert!(!results[1].provisional);
         }
+    }
+
+    #[test]
+    fn compatibility_points_to_errors_elsewhere_in_the_diagram() {
+        // The unzip cannot accept the i64 that it receives, so no operation
+        // after it can learn its message type, however far away it is.
+        for ops in [
+            json!({
+                "source": { "type": "node", "builder": "json_to_i64", "next": "broken" },
+                "broken": { "type": "unzip", "next": ["relay"] },
+                "relay": { "type": "fork_clone", "next": ["target"] }
+            }),
+            json!({
+                "source": { "type": "node", "builder": "json_to_i64", "next": "broken" },
+                "broken": { "type": "unzip", "next": ["first"] },
+                "first": { "type": "fork_clone", "next": ["relay"] },
+                "relay": { "type": "fork_clone", "next": ["target"] }
+            }),
+        ] {
+            let cause = input_port("broken");
+            let mut diagram = Diagram::from_json(json!({
+                "version": "0.1.0",
+                "start": "source",
+                "ops": ops
+            }))
+            .unwrap();
+            let ops = Arc::make_mut(&mut diagram.ops);
+            for (name, op) in [
+                (
+                    "target",
+                    json!({ "type": "node", "builder": "i64_to_json", "next": { "builtin": "terminate" } }),
+                ),
+                (
+                    "good",
+                    json!({ "type": "node", "builder": "json_to_i64", "next": "target" }),
+                ),
+            ] {
+                ops.insert(name.into(), serde_json::from_value(op).unwrap());
+            }
+            let relay_output: PortRef = output_ref(&"relay".into()).next_index(0).into();
+            let results = check_connections(
+                &test_registry(),
+                CompatibilityRequest {
+                    diagram,
+                    connections: vec![
+                        connection("relay", relay_output, input_port("target")),
+                        connection("good", output_port("good"), input_port("target")),
+                    ],
+                },
+            )
+            .results;
+
+            let relay = &results[0];
+            assert_eq!(relay.status, Unknown, "{}", relay.reason);
+            assert_eq!(
+                relay.related_ports,
+                std::slice::from_ref(&cause),
+                "{}",
+                relay.reason
+            );
+            let serialized = serde_json::to_value(relay).unwrap();
+            assert_eq!(
+                serialized["relatedPorts"],
+                serde_json::to_value([cause]).unwrap()
+            );
+
+            let good = &results[1];
+            assert_status(good, Compatible, false);
+            assert!(good.related_ports.is_empty());
+            assert!(
+                serde_json::to_value(good)
+                    .unwrap()
+                    .get("relatedPorts")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn compatibility_traces_errors_past_downstream_dependencies() {
+        // The first fork_clone has no incoming connection. It may still learn
+        // its type from the second one downstream, but that is not why it
+        // failed, so the trace must not stop at the second one.
+        let diagram = Diagram::from_json(json!({
+            "version": "0.1.0",
+            "start": "source",
+            "ops": {
+                "source": { "type": "node", "builder": "json_identity", "next": { "builtin": "terminate" } },
+                "first": { "type": "fork_clone", "next": ["second"] },
+                "second": { "type": "fork_clone", "next": [{ "builtin": "terminate" }] }
+            }
+        }))
+        .unwrap();
+        let second_output: PortRef = output_ref(&"second".into()).next_index(0).into();
+        let result = check_compatibility_request(
+            &test_registry(),
+            CompatibilityRequest {
+                diagram,
+                connections: vec![connection(
+                    "second",
+                    second_output,
+                    OperationRef::Terminate(Default::default()).into(),
+                )],
+            },
+        );
+        assert_eq!(result.status, Unknown, "{}", result.reason);
+        assert_eq!(
+            result.related_ports,
+            [input_port("first")],
+            "{}",
+            result.reason
+        );
+    }
+
+    #[test]
+    fn compatibility_points_to_the_buffer_that_a_consumer_cannot_use() {
+        let mut registry = test_registry();
+        registry
+            .register_node_builder(
+                NodeBuilderOptions::new("join_bool"),
+                |builder: &mut Builder, _: ()| {
+                    builder.create_map_block(|_: Vec<bool>| JsonMessage::Null)
+                },
+            )
+            .with_join();
+        for (mut ops, status, cause) in [
+            // The join needs bool buffers, so the i64 buffer is the problem.
+            (
+                json!({
+                    "source": { "type": "node", "builder": "json_to_i64", "next": "buffer" }
+                }),
+                Incompatible,
+                input_port("buffer"),
+            ),
+            // The buffer has no type because the unzip in front of it fails,
+            // so the problem is the unzip.
+            (
+                json!({
+                    "source": { "type": "node", "builder": "json_to_i64", "next": "broken" },
+                    "broken": { "type": "unzip", "next": ["buffer"] }
+                }),
+                Unknown,
+                input_port("broken"),
+            ),
+        ] {
+            ops["buffer"] = json!({ "type": "buffer" });
+            ops["consumer"] = json!({ "type": "join", "buffers": ["buffer"], "next": "target" });
+            ops["target"] = json!({
+                "type": "node",
+                "builder": "join_bool",
+                "next": { "builtin": "terminate" }
+            });
+            let diagram = Diagram::from_json(json!({
+                "version": "0.1.0",
+                "start": "source",
+                "ops": ops
+            }))
+            .unwrap();
+            let result = check_compatibility_request(
+                &registry,
+                CompatibilityRequest {
+                    diagram,
+                    connections: vec![connection(
+                        "consumer-output",
+                        output_port("consumer"),
+                        input_port("target"),
+                    )],
+                },
+            );
+            assert_eq!(result.status, status, "{}", result.reason);
+            assert_eq!(result.related_ports, [cause], "{}", result.reason);
+        }
+    }
+
+    #[test]
+    fn compatibility_related_ports_leave_out_the_connection() {
+        // The unzip that fails is the target of the connection being checked,
+        // so the connection itself already shows where the problem is.
+        let result = check_compatibility_request(
+            &test_registry(),
+            operation_request(
+                "json_to_i64",
+                json!({ "type": "unzip", "next": ["target"] }),
+                "i64_to_json",
+            ),
+        );
+        assert_status(&result, Incompatible, false);
+        assert!(
+            result.related_ports.is_empty(),
+            "{:?}",
+            result.related_ports
+        );
     }
 
     #[test]

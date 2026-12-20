@@ -7,20 +7,42 @@ import {
 } from './connection-compatibility-provider';
 import { useInteractionVisualization } from './interaction-visualization-provider';
 import type { NodeManager } from './node-manager';
+import {
+  type DiagramEditorNode,
+  isBuiltinNode,
+  isOperationNode,
+} from './nodes';
+import { RelatedNodeHighlights } from './related-node-highlights';
 import type { CompatibilityResult } from './types/api';
 import { useEdges } from './use-edges';
+import { nodesForPorts } from './utils/compatibility';
 import { validateSourceOutputCapacity } from './utils/connection';
 
 export interface ConnectionHintPanelProps {
   nodeManager: NodeManager;
   reconnectingEdgeId?: string;
   edgeResult?: CompatibilityResult;
+  /** The template being edited, if the editor is showing one. */
+  templateId?: string;
+}
+
+function nodeLabel(node: DiagramEditorNode): string {
+  if (isOperationNode(node)) {
+    return node.data.op.display_text || node.data.opId;
+  }
+  if (isBuiltinNode(node)) {
+    return node.type;
+  }
+  return node.type === 'sectionOutput'
+    ? node.data.outputId
+    : node.data.remappedId;
 }
 
 export function ConnectionHintPanel({
   nodeManager,
   reconnectingEdgeId,
   edgeResult,
+  templateId,
 }: ConnectionHintPanelProps) {
   const connection = useConnection();
   const edges = useEdges();
@@ -94,38 +116,54 @@ export function ConnectionHintPanel({
     }
   }
 
+  const relatedNodes =
+    compatibility && compatibility.status !== 'compatible'
+      ? nodesForPorts(nodeManager, compatibility.relatedPorts ?? [], templateId)
+      : [];
+
   return (
-    <Panel position="top-left">
-      <Paper
-        elevation={3}
-        sx={{
-          px: 2,
-          py: 1.5,
-          width: 320,
-          border: 1,
-          borderColor:
-            tone === 'success'
-              ? 'success.main'
-              : tone === 'error'
-                ? 'error.main'
-                : 'divider',
-        }}
-      >
-        <Stack spacing={0.5}>
-          <Typography variant="subtitle2">Connection Helper</Typography>
-          <Typography variant="body2">{message}</Typography>
-          {compatibility?.sourceType && (
-            <Typography variant="caption" color="text.secondary">
-              Source: {compatibility.sourceType}
-            </Typography>
-          )}
-          {compatibility?.targetType && (
-            <Typography variant="caption" color="text.secondary">
-              Target: {compatibility.targetType}
-            </Typography>
-          )}
-        </Stack>
-      </Paper>
-    </Panel>
+    <>
+      <Panel position="top-left">
+        <Paper
+          elevation={3}
+          sx={{
+            px: 2,
+            py: 1.5,
+            width: 320,
+            border: 1,
+            borderColor:
+              tone === 'success'
+                ? 'success.main'
+                : tone === 'error'
+                  ? 'error.main'
+                  : 'divider',
+          }}
+        >
+          <Stack spacing={0.5}>
+            <Typography variant="subtitle2">Connection Helper</Typography>
+            <Typography variant="body2">{message}</Typography>
+            {compatibility?.sourceType && (
+              <Typography variant="caption" color="text.secondary">
+                Source: {compatibility.sourceType}
+              </Typography>
+            )}
+            {compatibility?.targetType && (
+              <Typography variant="caption" color="text.secondary">
+                Target: {compatibility.targetType}
+              </Typography>
+            )}
+            {relatedNodes.length > 0 && (
+              <Typography variant="caption" color="text.secondary">
+                Related: {relatedNodes.map(nodeLabel).join(', ')}
+              </Typography>
+            )}
+          </Stack>
+        </Paper>
+      </Panel>
+      <RelatedNodeHighlights
+        nodeIds={relatedNodes.map(({ id }) => id)}
+        tone={compatibility?.status === 'incompatible' ? 'error' : 'warning'}
+      />
+    </>
   );
 }

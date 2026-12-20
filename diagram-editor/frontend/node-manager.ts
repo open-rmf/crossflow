@@ -69,11 +69,19 @@ export class NodeManager {
     }
   }
 
+  tryGetNodeFromNamespaceOpId(
+    namespace: string,
+    opId: string,
+  ): DiagramEditorNode | null {
+    return this.namespacedOpIdMap.get(joinNamespaces(namespace, opId)) ?? null;
+  }
+
   getNodeFromNamespaceOpId(namespace: string, opId: string): DiagramEditorNode {
-    const namespacedOpId = joinNamespaces(namespace, opId);
-    const node = this.namespacedOpIdMap.get(namespacedOpId);
+    const node = this.tryGetNodeFromNamespaceOpId(namespace, opId);
     if (!node) {
-      throw new Error(`cannot find node for operation "${namespacedOpId}"`);
+      throw new Error(
+        `cannot find node for operation "${joinNamespaces(namespace, opId)}"`,
+      );
     }
     return node;
   }
