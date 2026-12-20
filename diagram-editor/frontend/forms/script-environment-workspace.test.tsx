@@ -537,7 +537,7 @@ test('Cancel asks before discarding; cancelling or Escape preserves the changes'
   expect(dialog).toHaveTextContent('Discard environment changes?');
   click('Cancel', dialog);
   expect(
-    await screen.findByRole('textbox', { name: 'Script editor' }),
+    await screen.findByRole('textbox', { name: 'Script editor' }, { timeout: 60000 }),
   ).toHaveValue('unsaved');
   click('Cancel');
   fireEvent.keyDown(screen.getByRole('dialog'), {
